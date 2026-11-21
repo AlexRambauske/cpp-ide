@@ -1,0 +1,521 @@
+/* -------------- Reset / Global -------------- */
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+body {
+  font-family: "Segoe UI", sans-serif;
+  background-color: #1e1e1e;
+  color: #dcdcdc;
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* Authentication gate */
+#auth-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 20000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(135deg, #111827, #1e1e1e);
+}
+#auth-card {
+  width: min(420px, calc(100vw - 32px));
+  padding: 28px;
+  border: 1px solid #444;
+  border-radius: 10px;
+  background: #252526;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+#auth-card h1 {
+  margin-bottom: 8px;
+  color: #c586c0;
+  text-align: center;
+}
+#auth-card input {
+  width: 100%;
+  border: 1px solid #555;
+  border-radius: 4px;
+  background: #1e1e1e;
+  color: #fff;
+  padding: 10px;
+}
+.auth-actions { display: flex; gap: 10px; margin-top: 8px; }
+.auth-actions button {
+  flex: 1;
+  border: none;
+  border-radius: 4px;
+  padding: 10px;
+  background: #0e639c;
+  color: white;
+  cursor: pointer;
+}
+.auth-actions button.secondary { background: #374151; }
+.auth-error { min-height: 20px; color: #ff8080; }
+#account-name { margin-left: 8px; align-self: center; color: #c586c0; }
+.spinner-hidden { display: none; }
+
+#load-file-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  font-family: system-ui, sans-serif;
+}
+#load-file-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 8px;
+  border-bottom: 1px solid rgba(0, 0, 0, 0.05);
+}
+#load-file-list li.folder-row { cursor: pointer; }
+#load-file-list li .left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+}
+.toggle-marker {
+  width: 16px;
+  display: inline-block;
+  text-align: center;
+  user-select: none;
+}
+.file-name, .folder-name { user-select: none; }
+.file-actions, .folder-actions { display: flex; gap: 6px; }
+.file-actions button, .folder-actions button {
+  padding: 4px 8px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+/* -------------- Main IDE Container -------------- */
+#ide-container {
+  display: flex;
+  height: 100vh;
+}
+
+/* -------------- LEFT: Code Pane -------------- */
+#code-pane {
+  width: 50%;
+  display: flex;
+  flex-direction: column;
+  background-color: #252526;
+  position: relative; /* for absolute children */
+}
+
+/* --------- Top-left: Save / Load / Download Bar --------- */
+#top-bar {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  display: flex;
+  gap: 8px;
+  z-index: 2;
+}
+#top-bar button {
+  background-color: #0e639c;
+  border: none;
+  color: white;
+  padding: 6px 10px;
+  font-size: 13px;
+  cursor: pointer;
+  border-radius: 3px;
+  transition: background 0.2s;
+}
+#top-bar button:hover {
+  background-color: #1177bb;
+}
+
+/* --------- Top-right: Run Button with Spinner --------- */
+#run-group {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 2;
+}
+#run-button {
+  background-color: #0e639c;
+  border: none;
+  color: white;
+  padding: 6px 12px;
+  font-size: 14px;
+  cursor: pointer;
+  border-radius: 3px;
+  transition: background 0.2s;
+}
+#run-button:hover {
+  background-color: #1177bb;
+}
+#spinner {
+  font-size: 16px;
+}
+
+/* -------------- Notch so code starts below buttons -------------- */
+#editor-container {
+  flex: 1;
+  border-top: 1px solid #444;
+  padding-top: 40px;
+}
+
+/* -------------- RIGHT: Side Pane (Input / Output) -------------- */
+#side-pane {
+  width: 50%;
+  display: flex;
+  flex-direction: column;
+  background-color: #1e1e1e;
+}
+
+/* Common label styling */
+.label {
+  font-weight: bold;
+  margin-bottom: 4px;
+  color: #c586c0;
+  font-size: 14px;
+  padding-left: 8px;
+}
+
+/* INPUT Pane: top half */
+#input-pane {
+  flex: 1;
+  border-bottom: 1px solid #444;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+}
+#input-pane textarea {
+  flex: 1;
+  background-color: #252526;
+  color: #dcdcdc;
+  font-family: monospace;
+  font-size: 13px;
+  padding: 8px;
+  border: 1px solid #444;
+  resize: none;
+}
+
+/* OUTPUT Pane: bottom half */
+#output-pane {
+  height: 50%;
+  flex: 1;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+}
+#output-pane pre {
+  height: 100%;
+  background-color: #252526;
+  color: #dcdcdc;
+  font-family: monospace;
+  font-size: 13px;
+  padding: 8px;
+  border: 1px solid #444;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  display: block;
+}
+
+/* Runtime info label (hidden by default) */
+#runtime-label {
+  font-size: 12px;
+  color: #888;
+  align-self: flex-end;
+  margin-top: 4px;
+  display: none;
+}
+
+/* ----------- Load Menu Styles ----------- */
+#load-menu {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  background-color: rgba(0, 0, 0, 0.6);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 10;
+}
+
+#load-menu-box {
+  background-color: #252526;
+  padding: 32px; /* increased from 20px */
+  border-radius: 8px; /* slight increase for a chunkier look */
+  width: 650px; /* increased from 320px */
+  max-height: 90vh; /* more vertical room */
+  overflow-y: auto;
+  color: #dcdcdc;
+  position: relative;
+}
+
+#load-menu-box h2 {
+  margin-bottom: 16px; /* bit more spacing */
+  font-size: 18px; /* keep this the same */
+  color: #c586c0;
+  text-align: center;
+}
+  
+#close-load-menu {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  background: none;
+  border: none;
+  color: #888;
+  font-size: 18px;
+  cursor: pointer;
+}
+#close-load-menu:hover {
+  color: #ccc;
+}
+#load-file-list {
+  list-style: none;
+  padding: 0;
+  margin-top: 12px;
+}
+#load-file-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 0;
+  border-bottom: 1px solid #444;
+}
+#load-file-list li:last-child {
+  border-bottom: none;
+}
+
+/* ----------- Save Menu Styles ----------- */
+#save-menu {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.6);
+}
+
+#save-menu-box {
+  position: relative;
+  width: min(650px, 92vw);
+  max-height: 90vh;
+  overflow-y: auto;
+  padding: 32px;
+  border-radius: 8px;
+  background: #252526;
+  color: #dcdcdc;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+}
+
+#save-menu #save-menu-box {
+  background-color: #252526 !important;
+  background: #252526 !important;
+  color: #dcdcdc !important;
+}
+
+#save-menu #save-menu-box * {
+  color: #dcdcdc;
+}
+
+#save-menu-box h2 {
+  margin-bottom: 16px;
+  font-size: 18px;
+  color: #c586c0 !important;
+  text-align: center !important;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+}
+
+/* Remove indentation from Root folder */
+#save-location-list li:first-child .left {
+  padding-left: 0 !important;
+  margin-left: 0 !important;
+}
+
+#close-save-menu {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  background: none;
+  border: none;
+  color: #888;
+  font-size: 18px;
+  cursor: pointer;
+}
+
+#close-save-menu:hover {
+  color: #ccc;
+}
+
+#save-location-list {
+  list-style: none;
+  padding: 0;
+  margin-top: 12px;
+}
+
+#save-location-list li {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 0;
+  border-bottom: 1px solid #444;
+}
+
+#save-location-list li:last-child {
+  border-bottom: none;
+}
+
+#save-location-list li.folder-row {
+  cursor: pointer;
+}
+
+#save-location-list li .left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+}
+
+#save-location-list .toggle-marker {
+  width: 16px;
+  display: inline-block;
+  text-align: center;
+  user-select: none;
+}
+
+#save-location-list .folder-name {
+  user-select: none;
+  color: #dcdcdc;
+}
+
+#save-location-list .folder-actions {
+  display: flex;
+  gap: 6px;
+}
+
+/* Make save buttons match other buttons (blue theme) */
+.save-here-btn {
+  background-color: #007ACC !important; /* VS Code blue */
+  color: white !important;
+  border: none;
+  padding: 6px 12px;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  transition: background-color 0.2s;
+}
+
+.save-here-btn:hover {
+  background-color: #005a9e !important; /* Darker blue on hover */
+}
+
+.file-name {
+  flex: 1;
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.file-actions button {
+  margin-left: 4px;
+  background-color: #0e639c;
+  border: none;
+  color: white;
+  padding: 3px 6px;
+  font-size: 12px;
+  cursor: pointer;
+  border-radius: 3px;
+  transition: background 0.2s;
+}
+.file-actions button:hover {
+  background-color: #1177bb;
+}
+
+.hidden {
+  display: none !important;
+}
+
+#ide-container {
+  display: flex !important;
+  flex-direction: row !important;
+  height: 100vh !important; /* full height for clean layout */
+}
+
+#code-pane {
+  flex: 1 !important; /* stretch editor full width when side pane is gone */
+}
+
+/* ---------------- Autosave menu ---------------- */
+#cf-menu {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.6);
+  align-items: center;
+  justify-content: center;
+  z-index: 10000;
+}
+
+#cf-menu .menu-container {
+  background-color: #252526;
+  padding: 24px;
+  border-radius: 8px;
+  width: 560px;
+  max-width: 92vw;
+  color: #dcdcdc;
+  position: relative;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.5);
+}
+
+#cf-menu h2 {
+  margin-bottom: 16px;
+  font-size: 18px;
+  color: #c586c0;
+  text-align: center;
+}
+
+#close-cf-menu {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  background: none;
+  border: none;
+  color: #888;
+  font-size: 18px;
+  cursor: pointer;
+}
+
+#close-cf-menu:hover {
+  color: #ccc;
+}
+
+#cf-button-list > button {
+  display: block;
+  width: 100%;
+  margin-bottom: 8px;
+  box-sizing: border-box;
+}
+
+.codeforces-save {
+  padding: 10px 20px;
+  background-color: #007acc;
+  color: white;
+  border: none;
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.codeforces-save:hover {
+  background-color: #005a9e;
+}

@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Secure C++ IDE</title>
+  <meta name="csrf-token" content="{{ csrf_token }}">
+  <meta name="authenticated" content="{{ 'true' if authenticated else 'false' }}">
+  <meta name="username" content="{{ username }}">
+  <link rel="icon" href="/static/favicon.ico" type="image/x-icon" />
+  <!-- Load custom CSS -->
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+  <!-- Monaco Editor loader -->
+  <script src="/static/vendor/monaco/vs/loader.js"></script>
+
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+
+</head>
+<body>
+  <div id="auth-screen" class="{{ 'hidden' if authenticated else '' }}" role="dialog" aria-modal="true">
+    <form id="auth-card" autocomplete="on">
+      <h1>Secure C++ IDE</h1>
+      <p id="auth-error" class="auth-error" role="alert"></p>
+      <label for="auth-username">Username</label>
+      <input id="auth-username" name="username" minlength="3" maxlength="32"
+             pattern="[A-Za-z0-9_-]{3,32}" autocomplete="username" required>
+      <label for="auth-password">Password</label>
+      <input id="auth-password" name="password" type="password" minlength="12" maxlength="1024"
+             autocomplete="current-password" required>
+      <div class="auth-actions">
+        <button id="login-button" type="button">Log in</button>
+        <button id="signup-button" type="button" class="secondary">Sign up</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="ide-container" class="{{ '' if authenticated else 'hidden' }}">
+    <!-- LEFT HALF: code + top buttons -->
+    <div id="code-pane">
+      <!-- Top-left: Save / Load / Download -->
+      <div id="top-bar">
+        <button id="save-button">Save</button>
+        <button id="cf-menu-button">Autosaves</button>
+        <button id="load-button">Load</button>
+        <button id="download-button">Download</button>
+        <span id="account-name">{{ username }}</span>
+        <button id="logout-button">Log out</button>
+      </div>
+
+      <!-- Top-right: Run button -->
+      <div id="run-group">
+        <span id="spinner" class="spinner-hidden" aria-hidden="true">⏳</span>
+        <button id="run-button">Run</button>
+      </div>
+
+      <!-- Monaco Editor -->
+      <div id="editor-container"></div>
+    </div>
+
+    <!-- RIGHT HALF: split into input (top) and output (bottom) -->
+    <div id="side-pane">
+      <div id="input-pane">
+        <div class="label">Standard Input (cin):</div>
+        <textarea id="input" placeholder=""></textarea>
+      </div>
+      <div id="output-pane">
+        <div class="label">Output:</div>
+        <pre id="output-box"></pre>
+        <div id="runtime-label"></div>
+      </div>
+    </div>
+  </div>
+
+<div id="save-menu">
+  <div id="save-menu-box">
+    <button id="close-save-menu" type="button">X</button>
+    <h2>Choose Save Location</h2>
+    <ul id="save-location-list" class="file-list"></ul>
+  </div>
+</div>
+
+  <div id="cf-menu" class="menu-bg2">
+    <div class="menu-container">
+      <button id="close-cf-menu" class="close-menu-btn">X</button>
+      <h2>Autosave Actions</h2>
+      <div id="cf-button-list"></div>
+    </div>
+  </div>
+
+  <!-- Our main script -->
+  <script src="{{ url_for('static', filename='script.js') }}"></script>
+
+  <!-- ----------- Load Menu Modal ----------- -->
+  <div id="load-menu">
+    <div id="load-menu-box">
+      <button id="close-load-menu">X</button>
+      <h2>Saved Files</h2>
+      <ul id="load-file-list"></ul>
+    </div>
+  </div>
+
+</body>
+</html>

@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+.tox/
+.venv/
+venv/
+env/
+
+# Environment & Secrets
+.env*
+!.env.example
+*.pem
+*.key
+*.crt
+
+# Runtime Data (per-user code, SQLite, audit logs, runner temp)
+data/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+logs/
+
+# Docker / Container temp
+.docker/
+docker-compose.override.yml
+
+# Build / Dist
+dist/
+build/
+*.egg-info/
+*.whl
+
+# Test artifacts
+.coverage
+.coverage.*
+coverage.xml
+
+# Backups
+*.bak
+*.backup
+*.orig
+
+# IDE temp files
+*.tmp
+*.temp
