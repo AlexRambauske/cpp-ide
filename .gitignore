@@ -19,6 +19,8 @@ env/
 
 # Runtime Data (per-user code, SQLite, audit logs, runner temp)
 data/
+# Legacy saves directory at project root
+saves/
 *.db
 *.db-*
 *.sqlite
