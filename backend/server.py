@@ -4,6 +4,7 @@ import fcntl
 import hmac
 import hashlib
 import atexit
+import json
 import signal
 import os
 import re
@@ -13,12 +14,15 @@ import sqlite3
 import subprocess
 import time
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from pathlib import Path
 from functools import wraps
 from typing import Callable
 
-from flask import Flask, jsonify, request, render_template, session
+from flask import Flask, jsonify, redirect, request, render_template, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
 
@@ -41,6 +45,19 @@ is_production = os.getenv("APP_ENV", "").lower() == "production"
 secret_key = os.getenv("CPP_IDE_SESSION_SECRET")
 if is_production and (not secret_key or len(secret_key) < 32):
     raise RuntimeError("CPP_IDE_SESSION_SECRET must contain at least 32 characters in production")
+
+# Sign-in goes through alexram.app accounts. This site never sees those passwords: the
+# browser comes back with a one-time code, swapped for the account id with a direct call
+# to alexram.app that carries this site's own secret.
+SSO_APP_ID = "cpp-ide"
+SSO_SECRET = os.getenv("ALEXRAM_SSO_SECRET", "")
+SSO_ORIGIN = os.getenv("ALEXRAM_SSO_ORIGIN", "https://alexram.app").rstrip("/")
+SSO_INTERNAL = os.getenv("ALEXRAM_SSO_INTERNAL", "http://127.0.0.1:5003").rstrip("/")
+SSO_STATE_SECONDS = 600
+SSO_SUB_RE = re.compile(r"^[0-9a-f]{32}$")
+SSO_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{3,24}$")
+if is_production and len(SSO_SECRET) < 32:
+    raise RuntimeError("ALEXRAM_SSO_SECRET must contain at least 32 characters in production")
 
 app.config.update(
     SECRET_KEY=secret_key or secrets.token_hex(32),
@@ -130,8 +147,6 @@ def runner_lock(user_id: str) -> RunnerLock:
             RUNNER_LOCKS[user_id] = lock
         return lock
 
-USERNAME_RE = r"^[A-Za-z0-9_-]{3,32}$"
-MIN_PASSWORD_LENGTH = 10
 MAX_PASSWORD_LENGTH = 1024
 
 
@@ -168,10 +183,22 @@ def init_db() -> None:
             );
             """
         )
+        # Every gunicorn worker runs this at import. The write lock makes them take turns, so a
+        # second worker sees the first one's columns instead of failing to add them again.
+        connection.execute("BEGIN IMMEDIATE")
         # Repair a CREATE TABLE typo from older iterations if a DB has that exact schema.
         columns = {row[1] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
         if "created_at" not in columns:
             connection.execute("ALTER TABLE users ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
+        # sso_sub: the alexram.app account this user belongs to (NULL = old account not merged yet).
+        # sso_epoch: bumped to sign every session of this user out.
+        if "sso_sub" not in columns:
+            connection.execute("ALTER TABLE users ADD COLUMN sso_sub TEXT")
+        if "sso_epoch" not in columns:
+            connection.execute("ALTER TABLE users ADD COLUMN sso_epoch INTEGER NOT NULL DEFAULT 0")
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS users_sso_sub ON users(sso_sub) WHERE sso_sub IS NOT NULL"
+        )
 
 
 init_db()
@@ -245,20 +272,31 @@ def csrf_required(view: Callable):
     return wrapped
 
 
+def session_user() -> dict | None:
+    """The signed-in user, or None. Only users that belong to an alexram.app account can
+    be signed in, and only while their sign-out counter still matches the session's."""
+    user_id = session.get("user_id")
+    epoch = session.get("sso_epoch")
+    if not isinstance(user_id, str) or not isinstance(epoch, int):
+        return None
+    with db() as connection:
+        user = connection.execute(
+            "SELECT id, sso_sub, sso_epoch FROM users WHERE id = ?", (user_id,)
+        ).fetchone()
+    if user is None or user["sso_sub"] is None or user["sso_epoch"] != epoch:
+        return None
+    display_name = session.get("display_name")
+    return {"id": user["id"], "username": display_name if isinstance(display_name, str) else ""}
+
+
 def login_required(view: Callable):
     @wraps(view)
     def wrapped(*args, **kwargs):
-        user_id = session.get("user_id")
-        if not isinstance(user_id, str):
-            return jsonify({"status": "error", "message": "Authentication required"}), 401
-        with db() as connection:
-            user = connection.execute(
-                "SELECT id, username FROM users WHERE id = ?", (user_id,)
-            ).fetchone()
+        user = session_user()
         if user is None:
             session.clear()
             return jsonify({"status": "error", "message": "Authentication required"}), 401
-        request.current_user = {"id": user["id"], "username": user["username"]}
+        request.current_user = user
         return view(*args, **kwargs)
     return wrapped
 
@@ -287,32 +325,28 @@ def security_headers(response):
     return response
 
 
+SIGNIN_MESSAGES = {
+    "failed": "Sign-in did not finish. Please try again.",
+    "expired": "That sign-in took too long. Please try again.",
+}
+
+
 @app.route("/")
 def index():
-    ensure_csrf()
-    user_id = session.get("user_id")
-    authenticated = False
-    username = ""
-    if isinstance(user_id, str):
-        with db() as connection:
-            user = connection.execute(
-                "SELECT username FROM users WHERE id = ?", (user_id,)
-            ).fetchone()
-        if user:
-            authenticated = True
-            username = user["username"]
-    if not authenticated:
+    user = session_user()
+    if user is None:
         session.clear()
-        ensure_csrf()
+    ensure_csrf()
 
     main_cpp_path = BASE_DIR / "templates" / "main.cpp"
     initial_code = main_cpp_path.read_text(encoding="utf-8") if main_cpp_path.is_file() else "// main.cpp unavailable\n"
     return render_template(
         "index.html",
         initial_code=initial_code,
-        authenticated=authenticated,
-        username=username,
+        authenticated=user is not None,
+        username=user["username"] if user else "",
         csrf_token=ensure_csrf(),
+        signin_error=SIGNIN_MESSAGES.get(request.args.get("signin", ""), "") if user is None else "",
     )
 
 
@@ -323,14 +357,8 @@ def csrf_api():
 
 @app.route("/api/me")
 def me():
-    user_id = session.get("user_id")
-    if not isinstance(user_id, str):
-        return jsonify({"status": "error", "authenticated": False}), 401
-    with db() as connection:
-        user = connection.execute(
-            "SELECT username FROM users WHERE id = ?", (user_id,)
-        ).fetchone()
-    if not user:
+    user = session_user()
+    if user is None:
         session.clear()
         return jsonify({"status": "error", "authenticated": False}), 401
     return jsonify({"status": "ok", "authenticated": True, "username": user["username"]})
@@ -349,75 +377,107 @@ def template_code():
     return jsonify({"status": "ok", "code": code})
 
 
-@app.route("/auth/signup", methods=["POST"])
-@csrf_required
-def signup():
-    allowed, retry = rate_limit(f"signup:{client_ip()}", 5, 3600)
-    if not allowed:
-        return jsonify({"status": "error", "message": "Too many signup attempts"}), 429
+# Accounts are made and signed in to at alexram.app. Old accounts of this site cannot sign
+# in on their own any more; alexram.app merges them by checking their old password through
+# /internal/sso/verify and /internal/sso/link below.
+DUMMY_PASSWORD_HASH = generate_password_hash(secrets.token_hex(16), method="scrypt")
+UNUSABLE_PASSWORD_HASH = "!"  # never matches: users made through alexram.app have no password here
 
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return jsonify({"status": "error", "message": "Invalid request"}), 400
-    import re
-    username = str(data.get("username", "")).strip()
-    password = data.get("password")
-    if not re.fullmatch(USERNAME_RE, username):
-        return jsonify({"status": "error", "message": "Username must be 3-32 characters: letters, numbers, _ or -"}), 400
-    if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH or len(password) > MAX_PASSWORD_LENGTH:
-        return jsonify({"status": "error", "message": f"Password must be {MIN_PASSWORD_LENGTH}-{MAX_PASSWORD_LENGTH} characters"}), 400
 
-    user_id = str(uuid.uuid4())
-    password_hash = generate_password_hash(password, method="scrypt")
-    try:
-        with db() as connection:
-            connection.execute(
-                "INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
-                (user_id, username, password_hash, int(time.time())),
-            )
-    except sqlite3.IntegrityError:
-        return jsonify({"status": "error", "message": "Username is already in use"}), 409
-
-    user_dir = USERS_DIR / user_id
-    (user_dir / "saves").mkdir(parents=True, exist_ok=False)
+@app.route("/auth/sso/start")
+def sso_start():
+    state = secrets.token_urlsafe(32)
     session.clear()
     ensure_csrf()
-    session["user_id"] = user_id
-    session.permanent = True
-    audit(user_id, "signup")
-    return jsonify({"status": "ok", "username": username})
+    session["sso_state"] = state
+    session["sso_state_at"] = int(time.time())
+    query = urllib.parse.urlencode({"app": SSO_APP_ID, "state": state})
+    return redirect(f"{SSO_ORIGIN}/sso/authorize?{query}", code=303)
 
 
-@app.route("/auth/login", methods=["POST"])
-@csrf_required
-def login():
-    allowed, retry = rate_limit(f"login:{client_ip()}", 8, 900)
-    if not allowed:
-        return jsonify({"status": "error", "message": "Too many login attempts"}), 429
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """The secret goes to alexram.app and nowhere else, not even through a redirect."""
 
-    data = request.get_json(silent=True)
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def exchange_sso_code(code: str) -> dict | None:
+    request_body = json.dumps({"app": SSO_APP_ID, "code": code}).encode("utf-8")
+    exchange = urllib.request.Request(
+        f"{SSO_INTERNAL}/sso/token",
+        data=request_body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {SSO_SECRET}",
+            "Content-Type": "application/json",
+            "Host": urllib.parse.urlsplit(SSO_ORIGIN).netloc,
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(exchange, timeout=10) as response:
+            data = json.loads(response.read(16 * 1024))
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
     if not isinstance(data, dict):
-        return jsonify({"status": "error", "message": "Invalid request"}), 400
-    username = str(data.get("username", "")).strip()
-    password = data.get("password")
-    if not isinstance(password, str) or len(password) > MAX_PASSWORD_LENGTH:
-        return jsonify({"status": "error", "message": "Invalid credentials"}), 401
+        return None
+    sub, name = data.get("sub"), data.get("username")
+    if not isinstance(sub, str) or not SSO_SUB_RE.fullmatch(sub):
+        return None
+    if not isinstance(name, str) or not SSO_NAME_RE.fullmatch(name):
+        return None
+    return {"sub": sub, "username": name}
 
-    with db() as connection:
-        user = connection.execute(
-            "SELECT id, username, password_hash FROM users WHERE username = ?", (username,)
-        ).fetchone()
 
-    if user is None or not check_password_hash(user["password_hash"], password):
-        audit(None, "failed_login")
-        return jsonify({"status": "error", "message": "Invalid credentials"}), 401
+@app.route("/auth/sso/callback")
+def sso_callback():
+    expected = session.pop("sso_state", None)
+    started = session.pop("sso_state_at", 0)
+    state = request.args.get("state", "")
+    code = request.args.get("code", "")
+    if (not isinstance(expected, str) or not state
+            or not hmac.compare_digest(expected.encode(), state.encode())):
+        return redirect("/?signin=failed", code=303)
+    if not isinstance(started, int) or time.time() - started > SSO_STATE_SECONDS:
+        return redirect("/?signin=expired", code=303)
+    if not 20 <= len(code) <= 128 or len(SSO_SECRET) < 32:
+        return redirect("/?signin=failed", code=303)
+    identity = exchange_sso_code(code)
+    if identity is None:
+        return redirect("/?signin=failed", code=303)
+
+    created = False
+    try:
+        with db() as connection:
+            user = connection.execute(
+                "SELECT id, sso_epoch FROM users WHERE sso_sub = ?", (identity["sub"],)
+            ).fetchone()
+            if user is None:
+                # First visit with an account that chose to start fresh on this site.
+                user_id = str(uuid.uuid4())
+                connection.execute(
+                    "INSERT INTO users (id, username, password_hash, created_at, sso_sub, sso_epoch) "
+                    "VALUES (?, ?, ?, ?, ?, 0)",
+                    (user_id, f"sso:{identity['sub']}", UNUSABLE_PASSWORD_HASH, int(time.time()), identity["sub"]),
+                )
+                user = {"id": user_id, "sso_epoch": 0}
+                created = True
+    except sqlite3.IntegrityError:
+        # Two sign-ins raced to create the same user; the other one won.
+        return redirect("/auth/sso/start", code=303)
+    if created:
+        audit(user["id"], "signup")
+    (USERS_DIR / user["id"] / "saves").mkdir(parents=True, exist_ok=True)
 
     session.clear()
     ensure_csrf()
     session["user_id"] = user["id"]
+    session["sso_epoch"] = user["sso_epoch"]
+    session["display_name"] = identity["username"]
     session.permanent = True
     audit(user["id"], "login")
-    return jsonify({"status": "ok", "username": user["username"]})
+    return redirect("/", code=303)
 
 
 @app.route("/auth/logout", methods=["POST"])
@@ -426,7 +486,101 @@ def logout():
     audit(session.get("user_id"), "logout")
     session.clear()
     ensure_csrf()
-    return jsonify({"status": "ok"})
+    query = urllib.parse.urlencode({"app": SSO_APP_ID})
+    return jsonify({"status": "ok", "redirect": f"{SSO_ORIGIN}/sso/logout?{query}"})
+
+
+def internal_request_ok() -> bool:
+    """Calls from alexram.app come straight to the loopback port with this site's secret.
+    Anything that came through nginx or the tunnel carries forwarding headers and is refused."""
+    if len(SSO_SECRET) < 32:
+        return False
+    if request.remote_addr not in ("127.0.0.1", "::1"):
+        return False
+    for header in ("X-Forwarded-For", "X-Real-IP", "X-Forwarded-Proto", "CF-Connecting-IP", "Forwarded"):
+        if header in request.headers:
+            return False
+    supplied = request.headers.get("Authorization", "")
+    return hmac.compare_digest(supplied.encode(), f"Bearer {SSO_SECRET}".encode())
+
+
+def internal_payload() -> dict | None:
+    data = request.get_json(silent=True)
+    return data if isinstance(data, dict) else None
+
+
+def legacy_user(data: dict):
+    """Checks an old account's username and password. Returns (row, None) or (None, response)."""
+    username = data.get("username")
+    password = data.get("password")
+    if (not isinstance(username, str) or not isinstance(password, str)
+            or len(username) > 128 or len(password) > MAX_PASSWORD_LENGTH):
+        return None, (jsonify({"valid": False}), 401)
+    username = username.strip()
+    allowed, _ = rate_limit(f"sso-legacy:{username.lower()}", 10, 900)
+    if not allowed:
+        return None, (jsonify({"valid": False}), 429)
+    with db() as connection:
+        user = connection.execute(
+            "SELECT id, password_hash, sso_sub FROM users WHERE username = ? AND username NOT LIKE 'sso:%'",
+            (username,),
+        ).fetchone()
+    # Hash even for unknown users so the time taken does not tell which usernames exist.
+    stored = user["password_hash"] if user is not None else DUMMY_PASSWORD_HASH
+    if not check_password_hash(stored, password) or user is None:
+        audit(None, "failed_merge")
+        return None, (jsonify({"valid": False}), 401)
+    return user, None
+
+
+@app.route("/internal/sso/verify", methods=["POST"])
+def internal_verify():
+    if not internal_request_ok():
+        return jsonify({"error": "forbidden"}), 403
+    data = internal_payload()
+    if data is None:
+        return jsonify({"valid": False}), 400
+    user, failure = legacy_user(data)
+    if failure:
+        return failure
+    return jsonify({"valid": True, "linked": user["sso_sub"] is not None})
+
+
+@app.route("/internal/sso/link", methods=["POST"])
+def internal_link():
+    if not internal_request_ok():
+        return jsonify({"error": "forbidden"}), 403
+    data = internal_payload()
+    if data is None or not isinstance(data.get("sub"), str) or not SSO_SUB_RE.fullmatch(data["sub"]):
+        return jsonify({"ok": False}), 400
+    user, failure = legacy_user(data)
+    if failure:
+        return failure
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        taken = connection.execute("SELECT 1 FROM users WHERE sso_sub = ?", (data["sub"],)).fetchone()
+        if taken:
+            return jsonify({"ok": False, "error": "account_has_user"}), 409
+        updated = connection.execute(
+            "UPDATE users SET sso_sub = ?, sso_epoch = sso_epoch + 1 WHERE id = ? AND sso_sub IS NULL",
+            (data["sub"], user["id"]),
+        ).rowcount
+    if updated != 1:
+        return jsonify({"ok": False, "error": "already_linked"}), 409
+    audit(user["id"], "merged")
+    return jsonify({"ok": True})
+
+
+@app.route("/internal/sso/revoke", methods=["POST"])
+def internal_revoke():
+    if not internal_request_ok():
+        return jsonify({"error": "forbidden"}), 403
+    data = internal_payload()
+    if data is None or not isinstance(data.get("sub"), str) or not SSO_SUB_RE.fullmatch(data["sub"]):
+        return jsonify({"ok": False}), 400
+    with db() as connection:
+        connection.execute("UPDATE users SET sso_epoch = sso_epoch + 1 WHERE sso_sub = ?", (data["sub"],))
+    return jsonify({"ok": True})
 
 
 def current_save_dir() -> Path:

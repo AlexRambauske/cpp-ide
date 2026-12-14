@@ -47,7 +47,7 @@ body {
   padding: 10px;
 }
 .auth-actions { display: flex; gap: 10px; margin-top: 8px; }
-.auth-actions button {
+.auth-actions button, .auth-actions .auth-button {
   flex: 1;
   border: none;
   border-radius: 4px;
@@ -55,9 +55,17 @@ body {
   background: #0e639c;
   color: white;
   cursor: pointer;
+  font: inherit;
+  text-align: center;
+  text-decoration: none;
 }
-.auth-actions button.secondary { background: #374151; }
-.auth-error { min-height: 20px; color: #ff8080; }
+.auth-actions button.secondary, .auth-actions .auth-button.secondary { background: #374151; }
+.auth-actions .auth-button:hover { filter: brightness(1.12); }
+.auth-actions .auth-button:focus-visible { outline: 2px solid #c586c0; outline-offset: 2px; }
+.auth-error { min-height: 20px; margin: 0; color: #ff8080; }
+.auth-error:empty { min-height: 0; }
+.auth-lead { margin: 0; color: #d4d4d4; text-align: center; }
+.auth-note { margin: 6px 0 0; color: #9d9d9d; font-size: 13px; text-align: center; }
 #account-name { margin-left: 8px; align-self: center; color: #c586c0; }
 .spinner-hidden { display: none; }
 

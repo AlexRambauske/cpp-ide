@@ -102,11 +102,9 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("load-button").addEventListener("click", openLoadMenu);
   document.getElementById("download-button").addEventListener("click", downloadCurrentCode);
   document.getElementById("logout-button")?.addEventListener("click", logout);
-  document.getElementById("login-button")?.addEventListener("click", () => submitAuth("login"));
-  document.getElementById("signup-button")?.addEventListener("click", () => submitAuth("signup"));
-  document.getElementById("auth-card")?.addEventListener("submit", event => {
-    event.preventDefault();
-    submitAuth("login");
+  // Signing in leaves for alexram.app on purpose, so it must not trigger the unsaved-work prompt.
+  document.querySelectorAll("#auth-card .auth-button").forEach(link => {
+    link.addEventListener("click", () => { warnOnLeave = false; });
   });
   document.getElementById("close-save-menu")?.addEventListener("click", closeSaveMenu);
   document.getElementById("close-load-menu").addEventListener("click", () => {
@@ -128,9 +126,9 @@ document.addEventListener("DOMContentLoaded", () => {
     cfList.appendChild(button);
   });
 
-  let warnOnLeave = true;
   window.addEventListener("beforeunload", event => {
-    if (warnOnLeave) {
+    const signedIn = !document.getElementById("ide-container")?.classList.contains("hidden");
+    if (warnOnLeave && signedIn) {
       event.preventDefault();
       event.returnValue = "";
     }
@@ -142,34 +140,23 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 });
 
-async function submitAuth(mode) {
-  const errorBox = document.getElementById("auth-error");
-  const username = document.getElementById("auth-username").value.trim();
-  const password = document.getElementById("auth-password").value;
-  errorBox.textContent = "";
-  try {
-    const response = await fetch(`/auth/${mode}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username, password })
-    });
-    const result = await response.json();
-    if (!response.ok) {
-      errorBox.textContent = result.message || "Authentication failed";
-      return;
-    }
-    window.location.reload();
-  } catch (_) {
-    errorBox.textContent = "Unable to reach the server";
-  }
-}
+let warnOnLeave = true;
+const SIGN_OUT_ORIGIN = "https://alexram.app";
 
 async function logout() {
+  let next = "/";
   try {
-    await fetch("/auth/logout", { method: "POST" });
-  } finally {
-    window.location.reload();
+    const response = await fetch("/auth/logout", { method: "POST" });
+    const result = await response.json();
+    // Also end the alexram.app session, so "Log in" asks for a password again.
+    if (typeof result.redirect === "string" && new URL(result.redirect).origin === SIGN_OUT_ORIGIN) {
+      next = result.redirect;
+    }
+  } catch (_) {
+    // Fall back to reloading this page; the local session is gone or will be refused.
   }
+  warnOnLeave = false;
+  window.location.assign(next);
 }
 
 // ----------- 1) RUN CODE -----------
