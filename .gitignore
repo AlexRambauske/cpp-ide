@@ -19,6 +19,7 @@ env/
 
 # Runtime Data (per-user code, SQLite, audit logs, runner temp)
 data/
+repo/
 # Legacy saves directory at project root
 saves/
 *.db
@@ -62,3 +63,4 @@ coverage.xml
 # IDE temp files
 *.tmp
 *.temp
+

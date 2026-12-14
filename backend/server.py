@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hmac
 import hashlib
 import atexit
@@ -56,9 +57,22 @@ MAX_OUTPUT_BYTES = 100 * 1024
 MAX_USER_SAVE_BYTES = int(os.getenv("CPP_IDE_MAX_USER_SAVE_BYTES", str(50 * 1024 * 1024)))
 MAX_PERSISTENT_RUNNERS = max(1, int(os.getenv("CPP_IDE_MAX_PERSISTENT_RUNNERS", "25")))
 MAX_CONCURRENT_RUNNERS = max(1, int(os.getenv("CPP_IDE_MAX_CONCURRENT_RUNNERS", "8")))
-RUNNER_IMAGE = os.getenv("CPP_RUNNER_IMAGE", "gcc:14")
+# Built from runner/Dockerfile: gcc:14 plus /usr/local/bin/cpp-ide-launch, which
+# runs user programs under a seccomp filter that forbids execve/execveat (no
+# system(), popen() or shells from user code).
+# The image also carries a precompiled <bits/stdc++.h> built for COMPILE_FLAGS.
+RUNNER_IMAGE = os.getenv("CPP_RUNNER_IMAGE", "cpp-ide-runner:2")
+RUNNER_LAUNCHER = "/usr/local/bin/cpp-ide-launch"
+# Must match the flags in runner/Dockerfile, or the precompiled header goes unused.
+COMPILE_FLAGS = "-std=c++23 -O2 -pipe -fstack-protector-strong -D_FORTIFY_SOURCE=2"
+# Address-space caps enforced with ulimit -v, per process.
+RUN_MEMORY_KB = max(65536, int(os.getenv("CPP_IDE_RUN_MEMORY_KB", str(512 * 1024))))
+COMPILE_MEMORY_KB = max(262144, int(os.getenv("CPP_IDE_COMPILE_MEMORY_KB", str(1536 * 1024))))
+# Memory cgroup limit for each runner container (Docker --memory), for everything in it
+# together, /workspace and /tmp included. Needs the kernel's memory cgroup, which Raspberry
+# Pi OS turns off unless cmdline.txt has cgroup_enable=memory.
+RUNNER_MEMORY_MB = max(256, int(os.getenv("CPP_IDE_RUNNER_MEMORY_MB", "1024")))
 
-RUNNER_LOCKS: dict[str, threading.Lock] = {}
 RUNNER_LOCKS_GUARD = threading.Lock()
 ENSURED_RUNNERS: set[str] = set()
 RUNNER_CREATION_LOCK = threading.Lock()
@@ -66,15 +80,59 @@ GLOBAL_RUN_SEMAPHORE = threading.BoundedSemaphore(MAX_CONCURRENT_RUNNERS)
 DOCKER_INFO_CACHE: tuple[float, bool] = (0.0, False)
 
 
-def runner_lock(user_id: str) -> threading.Lock:
+class RunnerLock:
+    """One run at a time per user, across threads and across gunicorn worker processes
+    (each worker has its own memory, so a threading lock alone lets two workers share a
+    runner's /workspace at once)."""
+
+    def __init__(self, user_id: str):
+        self.thread_lock = threading.Lock()
+        digest = hashlib.sha256(f"cpp-ide:{user_id}".encode("utf-8")).hexdigest()[:24]
+        self.path = RUNNERS_DIR / f"{digest}.lock"
+        self.fd: int | None = None
+
+    def acquire(self, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        if not self.thread_lock.acquire(timeout=timeout):
+            return False
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            self.thread_lock.release()
+            return False
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.fd = fd
+                return True
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    self.thread_lock.release()
+                    return False
+                time.sleep(0.02)
+
+    def release(self) -> None:
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            os.close(fd)  # closing the descriptor drops the flock
+        self.thread_lock.release()
+
+
+RUNNER_LOCKS: dict[str, RunnerLock] = {}
+
+
+def runner_lock(user_id: str) -> RunnerLock:
     with RUNNER_LOCKS_GUARD:
         lock = RUNNER_LOCKS.get(user_id)
         if lock is None:
-            lock = threading.Lock()
+            lock = RunnerLock(user_id)
             RUNNER_LOCKS[user_id] = lock
         return lock
 
 USERNAME_RE = r"^[A-Za-z0-9_-]{3,32}$"
+MIN_PASSWORD_LENGTH = 10
+MAX_PASSWORD_LENGTH = 1024
 
 
 def db() -> sqlite3.Connection:
@@ -306,8 +364,8 @@ def signup():
     password = data.get("password")
     if not re.fullmatch(USERNAME_RE, username):
         return jsonify({"status": "error", "message": "Username must be 3-32 characters: letters, numbers, _ or -"}), 400
-    if not isinstance(password, str) or len(password) < 12 or len(password) > 1024:
-        return jsonify({"status": "error", "message": "Password must be 12-1024 characters"}), 400
+    if not isinstance(password, str) or len(password) < MIN_PASSWORD_LENGTH or len(password) > MAX_PASSWORD_LENGTH:
+        return jsonify({"status": "error", "message": f"Password must be {MIN_PASSWORD_LENGTH}-{MAX_PASSWORD_LENGTH} characters"}), 400
 
     user_id = str(uuid.uuid4())
     password_hash = generate_password_hash(password, method="scrypt")
@@ -342,7 +400,7 @@ def login():
         return jsonify({"status": "error", "message": "Invalid request"}), 400
     username = str(data.get("username", "")).strip()
     password = data.get("password")
-    if not isinstance(password, str) or len(password) > 1024:
+    if not isinstance(password, str) or len(password) > MAX_PASSWORD_LENGTH:
         return jsonify({"status": "error", "message": "Invalid credentials"}), 401
 
     with db() as connection:
@@ -668,29 +726,29 @@ def _ensure_runner_unlocked(user_id: str) -> str:
         if running.returncode == 0 and running.stdout.strip() == "true":
             return name
 
+    # One docker call for everything we check (each call costs ~25 ms on the Pi).
     inspect = subprocess.run(
-        ["docker", "inspect", "-f", "{{.State.Running}}", name],
+        ["docker", "inspect", "-f",
+         "{{.State.Running}}\n{{.Config.Image}}\n{{.HostConfig.Memory}}\n{{json .HostConfig.Tmpfs}}", name],
         capture_output=True,
         text=True,
         timeout=8,
         check=False,
     )
-    tmpfs = subprocess.run(
-        ["docker", "inspect", "-f", "{{json .HostConfig.Tmpfs}}", name],
-        capture_output=True,
-        text=True,
-        timeout=8,
-        check=False,
-    )
+    fields = inspect.stdout.split("\n", 3) if inspect.returncode == 0 else []
     workspace_ok = (
-        inspect.returncode == 0
-        and tmpfs.returncode == 0
-        and '"/workspace":' in tmpfs.stdout
-        and "mode=1777" in tmpfs.stdout
+        len(fields) == 4
+        and '"/workspace":' in fields[3]
+        and "mode=1777" in fields[3]
+        # Recreate runners built from an older image (e.g. one without the launcher)
+        # or with an older memory limit.
+        and fields[1].strip() == RUNNER_IMAGE
+        # (0 when the kernel has no memory cgroup and docker dropped the limit)
+        and fields[2].strip() in (str(RUNNER_MEMORY_MB * 1024 * 1024), "0")
     )
     if inspect.returncode == 0:
         if workspace_ok:
-            if inspect.stdout.strip() != "true":
+            if fields[0].strip() != "true":
                 subprocess.run(
                     ["docker", "start", name],
                     capture_output=True,
@@ -726,8 +784,9 @@ def _ensure_runner_unlocked(user_id: str) -> str:
             "--network", "none",
             "--read-only",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
-            "--tmpfs", "/workspace:rw,nosuid,nodev,exec,mode=1777,size=64m",
-            "--memory", "256m",
+            "--tmpfs", "/workspace:rw,nosuid,nodev,exec,uid=65532,gid=65532,mode=1777,size=64m",
+            "--memory", f"{RUNNER_MEMORY_MB}m",
+            "--memory-swap", f"{RUNNER_MEMORY_MB}m",
             "--cpus", "1",
             "--pids-limit", "64",
             "--security-opt", "no-new-privileges",
@@ -750,23 +809,30 @@ def ensure_runner(user_id: str) -> str:
         return _ensure_runner_unlocked(user_id)
 
 
+# Kills everything a program left running in the runner and empties its folders.
+RESET_SCRIPT = (
+    "for pid in $(ps -eo pid=); do "
+    "[ \"$pid\" = 1 ] && continue; "
+    "[ \"$pid\" = $$ ] && continue; "
+    "kill -9 \"$pid\" 2>/dev/null || true; "
+    "done; "
+    "find /workspace/cpp-ide -mindepth 1 -delete 2>/dev/null || true; "
+    "find /tmp -mindepth 1 -delete 2>/dev/null || true"
+)
+
+
 def reset_runner(name: str) -> None:
     subprocess.run(
-        ["docker", "restart", "-t", "1", name],
+        [
+            "docker", "exec", name, "sh", "-c", RESET_SCRIPT,
+        ],
         capture_output=True,
-        timeout=10,
+        timeout=5,
         check=False,
     )
 
 
 def stop_and_reset_runner(name: str) -> None:
-    subprocess.run(
-        ["docker", "exec", name, "sh", "-c",
-         "find /workspace/cpp-ide -mindepth 1 -delete 2>/dev/null || true"],
-        capture_output=True,
-        timeout=5,
-        check=False,
-    )
     reset_runner(name)
 
 
@@ -854,39 +920,22 @@ def run_code():
                 "exit_code": -1,
             }), 503
 
+        # Each docker exec costs ~85 ms on the Pi, so a run uses two: one writes the
+        # source and compiles it, one runs the program and then cleans the runner.
+        needs_reset = True
         try:
-            try:
-                subprocess.run(
-                    ["docker", "exec", runner, "sh", "-c", "rm -rf /workspace/cpp-ide && mkdir -m 700 /workspace/cpp-ide"],
-                    capture_output=True,
-                    timeout=8,
-                    check=True,
-                )
-                subprocess.run(
-                    ["docker", "exec", "-i", runner, "sh", "-c",
-                     "head -c 204800 > /workspace/cpp-ide/main.cpp"],
-                    input=code.encode("utf-8"),
-                    capture_output=True,
-                    timeout=8,
-                    check=True,
-                )
-            except (subprocess.SubprocessError, subprocess.TimeoutExpired, OSError):
-                return jsonify({
-                    "status": "error",
-                    "error": "Secure execution setup failed.",
-                    "exit_code": -1,
-                }), 503
-
             compile_marker = f"__CPP_IDE_COMPILE_NS_{uuid.uuid4().hex}__"
             compile_start = time.perf_counter()
             try:
                 compile_proc = subprocess.run(
                     [
-                        "docker", "exec", runner, "sh", "-c",
+                        "docker", "exec", "-i", runner, "sh", "-c",
+                        "{ rm -rf /workspace/cpp-ide && mkdir -m 700 /workspace/cpp-ide && "
+                        "head -c 204800 > /workspace/cpp-ide/main.cpp; } || exit 97; "
                         "start=$(date +%s%N); "
                         "ulimit -f 1024; "
-                        "timeout -k 1s 20s g++ -std=c++23 -O2 "
-                        "-fstack-protector-strong -D_FORTIFY_SOURCE=2 "
+                        f"ulimit -v {COMPILE_MEMORY_KB}; "
+                        f"timeout -k 1s 20s g++ {COMPILE_FLAGS} "
                         "/workspace/cpp-ide/main.cpp -o /workspace/cpp-ide/main "
                         "> /workspace/cpp-ide/compiler.stdout 2> /workspace/cpp-ide/compiler.stderr; status=$?; "
                         "if [ $status -eq 0 ]; then chmod 700 /workspace/cpp-ide/main; fi; "
@@ -896,9 +945,16 @@ def run_code():
                         "head -c 65536 /workspace/cpp-ide/compiler.stderr >&2; "
                         "exit $status",
                     ],
+                    input=code.encode("utf-8"),
                     capture_output=True,
-                    timeout=22,
+                    timeout=24,
                 )
+            except OSError:
+                return jsonify({
+                    "status": "error",
+                    "error": "Secure execution setup failed.",
+                    "exit_code": -1,
+                }), 503
             except subprocess.TimeoutExpired:
                 return jsonify({
                     "status": "error",
@@ -913,7 +969,14 @@ def run_code():
             if marker_match:
                 compile_time = round(int(marker_match.group(1)) / 1_000_000_000, 4)
                 compile_proc.stderr = re.sub(rf"\n?{re.escape(compile_marker)}[0-9]+", "", compile_proc.stderr)
+            if not marker_match:  # the source could not be written, or docker exec failed
+                return jsonify({
+                    "status": "error",
+                    "error": "Secure execution setup failed.",
+                    "exit_code": -1,
+                }), 503
             if compile_proc.returncode != 0:
+                needs_reset = False  # no user code ran; the next run starts a fresh folder
                 compiler_output = "\n".join(
                     value for value in (compile_proc.stdout, compile_proc.stderr) if value
                 ).strip()
@@ -932,18 +995,23 @@ def run_code():
                         "docker", "exec", "-i", runner, "sh", "-c",
                         "start=$(date +%s%N); "
                         "ulimit -f 1024; "
-                        "timeout -k 1s 5s /workspace/cpp-ide/main "
+                        f"ulimit -v {RUN_MEMORY_KB}; "
+                        f"timeout -k 1s 5s {RUNNER_LAUNCHER} /workspace/cpp-ide/main "
                         "> /workspace/cpp-ide/program.stdout 2> /workspace/cpp-ide/program.stderr; status=$?; "
                         "end=$(date +%s%N); "
                         f"printf '\\n{run_marker}%s' \"$((end-start))\" >&2; "
                         "head -c 102400 /workspace/cpp-ide/program.stdout; "
                         "head -c 102400 /workspace/cpp-ide/program.stderr >&2; "
+                        f"{RESET_SCRIPT}; "
                         "exit $status",
                     ],
                     input=stdin.encode("utf-8"),
                     capture_output=True,
                     timeout=7,
                 )
+                # The run script already killed leftovers and emptied the folders.
+                needs_reset = not re.search(rf"{re.escape(run_marker)}[0-9]+",
+                                            (run_proc.stderr or b"").decode("utf-8", "replace"))
                 run_proc.stdout = (run_proc.stdout or b"").decode("utf-8", "replace")
                 run_proc.stderr = (run_proc.stderr or b"").decode("utf-8", "replace")
                 runtime = round(time.perf_counter() - run_start, 4)
@@ -981,7 +1049,8 @@ def run_code():
                     "exit_code": -1,
                 }), 500
         finally:
-            stop_and_reset_runner(runner)
+            if needs_reset:
+                stop_and_reset_runner(runner)
     finally:
         lock.release()
         GLOBAL_RUN_SEMAPHORE.release()
@@ -1019,6 +1088,6 @@ if __name__ == "__main__":
     app.run(
         debug=False,
         host=os.getenv("CPP_IDE_HOST", "127.0.0.1"),
-        port=int(os.getenv("CPP_IDE_PORT", "6502")),
+        port=int(os.getenv("CPP_IDE_PORT", "5004")),
         threaded=True,
     )
